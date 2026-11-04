@@ -228,10 +228,7 @@ def style_layer(layer):
     labels.scaleVisibility = True
     labels.minimumScale = 50000
     labels.maximumScale = 0
-    try:
-        labels.placement = enum_value(Qgis, 'LabelPlacement', 'AroundPoint')
-    except AttributeError:
-        labels.placement = QgsPalLayerSettings.AroundPoint
+    labels.placement = Qgis.LabelPlacement.AroundPoint
     layer.setLabeling(QgsVectorLayerSimpleLabeling(labels))
     layer.setLabelsEnabled(True)
 

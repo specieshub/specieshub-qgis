@@ -22,7 +22,7 @@ POLL_MAX_MS = 10 * 60 * 1000
 
 
 def log(message, level=None):
-    QgsMessageLog.logMessage(message, 'SpeciesHub', level if level is not None else Qgis.Info)
+    QgsMessageLog.logMessage(message, 'SpeciesHub', level if level is not None else Qgis.MessageLevel.Info)
 
 
 # The token ends on the server too, so Settings > Connected apps does not keep
@@ -35,7 +35,7 @@ def revoke_on_server(settings, url, authcfg):
         ApiClient(url, authcfg, settings.locale).revoke_current()
         log('Token ended on %s' % url)
     except ApiError as e:
-        log('Token not ended on the server (%s); removed here anyway' % e, Qgis.Warning)
+        log('Token not ended on the server (%s); removed here anyway' % e, Qgis.MessageLevel.Warning)
 
 
 # Disconnect, from this dialog or the About card: server first, then the
@@ -321,7 +321,7 @@ class ConnectDialog(QDialog):
         try:
             answer = client.pair_poll(self._device_code) or {}
         except ApiError as e:
-            log('Pairing poll failed: %s' % e, Qgis.Warning)
+            log('Pairing poll failed: %s' % e, Qgis.MessageLevel.Warning)
             self._stop_pairing(str(e))
             return
         status = answer.get('status')
