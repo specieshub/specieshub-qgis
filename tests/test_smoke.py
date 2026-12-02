@@ -135,11 +135,11 @@ class SmokeTest(unittest.TestCase):
         from specieshub.dialogs.about_dialog import AboutDialog, plugin_version
         from specieshub.settings import Settings
         dialog = AboutDialog(Settings())
-        self.assertEqual(plugin_version(), '0.1.4')
+        self.assertEqual(plugin_version(), '0.1.5')
         texts = ' '.join(label.text() for label in dialog.findChildren(QLabel))
         self.assertIn('Official plugin for QGIS', texts)
         self.assertIn('Home for biodiversity data', texts)
-        self.assertIn('Version 0.1.4', texts)
+        self.assertIn('Version 0.1.5', texts)
         self.assertEqual(dialog.card_title.text(), 'Not connected')
         self.assertEqual(dialog.card_button.text(), 'Sign in')
         dialog.close()
@@ -451,6 +451,37 @@ class SmokeTest(unittest.TestCase):
         self.assertIsNone(again.since)
         layer.dataProvider().reloadData()
         self.assertEqual(layer.featureCount(), 1)
+
+
+    def test_token_store_reads_both_answer_shapes(self):
+        from unittest import mock
+        from specieshub import auth
+
+        class Manager:
+            def __init__(self, shape):
+                self.shape = shape
+
+            def authMethodsKeys(self):
+                return [auth.METHOD]
+
+            def isDisabled(self):
+                return self.shape == 'disabled'
+
+            def storeAuthenticationConfig(self, config):
+                if self.shape == 'tuple':  # QGIS 4.4: the id is on the returned copy only
+                    from qgis.core import QgsAuthMethodConfig
+                    stored = QgsAuthMethodConfig(config)
+                    stored.setId('abc1234')
+                    return True, stored
+                config.setId('old1234')
+                return True
+
+        for shape, expected in (('tuple', 'abc1234'), ('bool', 'old1234')):
+            with mock.patch.object(auth, '_manager', return_value=Manager(shape)):
+                self.assertEqual(auth.store_token('shp_x', 'label'), expected)
+        with mock.patch.object(auth, '_manager', return_value=Manager('disabled')):
+            with self.assertRaises(auth.AuthError):
+                auth.store_token('shp_x', 'label')
 
 
 if __name__ == '__main__':

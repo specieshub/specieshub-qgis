@@ -31,13 +31,19 @@ def store_token(token, label):
     """Save a bearer token; returns the authentication config id."""
     if not method_available():
         raise AuthError('This QGIS build has no "API header" authentication method (QGIS 3.30 or later is needed).')
+    manager = _manager()
+    if manager.isDisabled():
+        raise AuthError('The QGIS authentication system is switched off in this session. Restart QGIS and sign in again.')
     config = QgsAuthMethodConfig(METHOD)
     config.setName(label)
     config.setConfig('Authorization', 'Bearer ' + token.strip())
-    manager = _manager()
-    if not manager.storeAuthenticationConfig(config):
+    # QGIS 4.4 answers (ok, stored config) and leaves the id on the copy; earlier
+    # versions answer ok and set the id on the config passed in (0.1.5)
+    answer = manager.storeAuthenticationConfig(config)
+    stored, ok = (answer[1], answer[0]) if isinstance(answer, tuple) else (config, answer)
+    if not ok or not stored.id():
         raise AuthError('QGIS could not store the token in its authentication database.')
-    return config.id()
+    return stored.id()
 
 
 def remove_token(authcfg):

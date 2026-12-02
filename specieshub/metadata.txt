@@ -5,10 +5,11 @@ qgisMaximumVersion=4.99
 supportsQt6=True
 description=Load your SpeciesHub observations into QGIS
 about=Sign in to SpeciesHub and add your observations as a point layer, one row per observation with its notes and recorded field values: all your data, your private data or one group, one observation type, taxon names, in the whole account or in the current map extent. Written to a GeoPackage, refreshable later.
-version=0.1.4
+version=0.1.5
 author=SpeciesHub
 email=info@specieshub.io
-changelog=0.1.4 Refresh loads only what changed, from the layer's right-click menu and when a project opens; progress above the map with Cancel; a note for large loads and a question above 250,000 sites; one load at a time; four times larger pages.
+changelog=0.1.5 Signing in works on QGIS 4.4, which stores the token differently.
+    0.1.4 Refresh loads only what changed, from the layer's right-click menu and when a project opens; progress above the map with Cancel; a note for large loads and a question above 250,000 sites; one load at a time; four times larger pages.
     0.1.3 Named SpeciesHub Connector; full enum names for the Qt 6 check.
     0.1.2 Needs QGIS 3.44 or later, the oldest version it is tested on.
     0.1.1 Links and the spinner readable in dark themes.
