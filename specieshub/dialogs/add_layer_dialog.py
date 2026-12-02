@@ -489,7 +489,17 @@ class AddLayerDialog(QDialog):
                 'This is a large load, and it can take several minutes or more. It runs in the background: '
                 'QGIS stays usable, the progress shows above the map, and you can cancel it there. '
                 'A group, an observation type, species or the current map extent make it smaller and faster.')
-        self.size_note.setVisible(large)
+        if large == self.size_note.isHidden():
+            self.size_note.setVisible(large)
+            # an open window keeps its height when the note appears, and Qt
+            # squeezes the species box to make room: grow it once laid out
+            QTimer.singleShot(0, self._fit_height)
+
+    def _fit_height(self):
+        self.layout().activate()
+        needed = self.sizeHint().height()
+        if self.height() < needed:
+            self.resize(self.width(), needed)
 
     def _browse(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Save to', self.file.text().strip() or os.path.expanduser('~'), 'GeoPackage (*.gpkg)')
