@@ -21,6 +21,11 @@ COUNT_DEBOUNCE_MS = 400
 # The server's name search costs ~6 s for a three-letter prefix over 3.9M names
 # and under a quarter of a second from four letters on (measured 2026-10-28)
 MIN_SEARCH_CHARS = 4
+# A load past LARGE_SITES gets a note under the count, one past CONFIRM_SITES
+# asks before it starts (0.1.4, Danas's testing: millions of sites took 10
+# minutes with nothing to show). No hard limit: large accounts need their data.
+LARGE_SITES = 50000
+CONFIRM_SITES = 250000
 DEFAULT_FILE = 'specieshub_observations.gpkg'
 
 
@@ -194,6 +199,7 @@ class AddLayerDialog(QDialog):
         self._search_serial = 0   # answers to an older search are dropped
         self._count_serial = 0
         self.total = None
+        self.total_exact = False  # False while the total is the query's capped "10,000+"
         self.setWindowTitle('Add SpeciesHub data')
         self.setMinimumWidth(620)
         self._search_timer = QTimer(self)
@@ -280,6 +286,11 @@ class AddLayerDialog(QDialog):
         form.addRow('Save to', save)
         layout.addLayout(form)
         layout.addStretch()
+        self.size_note = QLabel('')
+        self.size_note.setWordWrap(True)
+        self.size_note.setVisible(False)
+        layout.addSpacing(12)
+        layout.addWidget(self.size_note)
         layout.addSpacing(20)
 
         foot = QHBoxLayout()
@@ -408,13 +419,16 @@ class AddLayerDialog(QDialog):
 
     def _schedule_count(self, *_):
         self.total = None
+        self.total_exact = False
+        self._show_size(None, False)
         self.count_label.setText('Counting...')
         self.load.setText('Load')
         self.load.setEnabled(True)
         self._count_timer.start()
 
     # The count runs on its own after every change (debounced) and on Recount;
-    # the foot and the Load button say the number, "more than" at the server's cap
+    # the foot and the Load button say the number. Past the query's cap the
+    # exact count follows (POST /sites/count); without it they say "more than".
     def _count(self):
         self._count_timer.stop()
         self._count_serial += 1
@@ -435,14 +449,47 @@ class AddLayerDialog(QDialog):
                 self.count_label.setText('The server could not count the matches in time.')
                 self.load.setText('Load')
             elif page.get('totalCapped'):
-                self.count_label.setText('More than %s sites match' % format(int(total), ','))
-                self.load.setText('Load %s+ sites' % format(int(total), ','))
+                self._show_capped(int(total))
+                self.count_label.setText('More than %s sites match. Counting all...' % format(int(total), ','))
+                self.client.count_sites_async(request.body(), lambda answer, err: counted(answer, err, int(total)))
             else:
-                self.count_label.setText('%s site%s match' % (format(int(total), ','), '' if int(total) == 1 else 's'))
-                self.load.setText('Load %s site%s' % (format(int(total), ','), '' if int(total) == 1 else 's'))
+                self._show_exact(int(total))
             self.load.setEnabled(total is None or int(total) > 0)  # nothing to load is not a button
 
+        def counted(answer, error, capped):
+            if serial != self._count_serial:
+                return
+            exact = (answer or {}).get('total') if error is None else None
+            if exact is None:
+                self._show_capped(capped)  # an older server, or the count ran out of time
+                return
+            self.total = int(exact)
+            self._show_exact(int(exact))
+
         self.client.query_sites_async(request.body(limit=1), done)
+
+    def _show_exact(self, total):
+        self.total_exact = True
+        plural = '' if total == 1 else 's'
+        self.count_label.setText('%s site%s match' % (format(total, ','), plural))
+        self.load.setText('Load %s site%s' % (format(total, ','), plural))
+        self._show_size(total, True)
+
+    def _show_capped(self, capped):
+        self.total_exact = False
+        self.count_label.setText('More than %s sites match' % format(capped, ','))
+        self.load.setText('Load %s+ sites' % format(capped, ','))
+        self._show_size(capped, False)
+
+    # The note under the form for a large load: what to expect and how to make it smaller
+    def _show_size(self, total, exact):
+        large = total is not None and (not exact or total >= LARGE_SITES)
+        if large:
+            self.size_note.setText(
+                'This is a large load, and it can take several minutes or more. It runs in the background: '
+                'QGIS stays usable, the progress shows above the map, and you can cancel it there. '
+                'A group, an observation type, species or the current map extent make it smaller and faster.')
+        self.size_note.setVisible(large)
 
     def _browse(self):
         path, _ = QFileDialog.getSaveFileName(self, 'Save to', self.file.text().strip() or os.path.expanduser('~'), 'GeoPackage (*.gpkg)')
@@ -466,5 +513,15 @@ class AddLayerDialog(QDialog):
             return
         if not self.path.lower().endswith('.gpkg'):
             self.path += '.gpkg'
+        if self.total_exact and self.total and int(self.total) >= CONFIRM_SITES:
+            sites = format(int(self.total), ',')
+            answer = QMessageBox.question(
+                self, 'Load %s sites?' % sites,
+                'Loading %s sites can take a long time. It runs in the background, and you can cancel it '
+                'at any time from the progress bar above the map.' % sites,
+                enum_value(QMessageBox, 'StandardButton', 'Yes') | enum_value(QMessageBox, 'StandardButton', 'Cancel'),
+                enum_value(QMessageBox, 'StandardButton', 'Yes'))
+            if answer != enum_value(QMessageBox, 'StandardButton', 'Yes'):
+                return
         self.settings.output_dir = os.path.dirname(self.path)
         super().accept()

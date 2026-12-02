@@ -15,7 +15,7 @@ from qgis.PyQt.QtNetwork import QNetworkRequest, QNetworkReply
 
 from .compat import enum_value
 
-USER_AGENT = 'SpeciesHub-QGIS/0.1.3'
+USER_AGENT = 'SpeciesHub-QGIS/0.1.4'
 RETRY_STATUSES = (429, 503)
 DEFAULT_RETRY_AFTER_S = 5
 MAX_RETRIES = 4
@@ -78,6 +78,12 @@ class ApiClient:
     def query_sites_async(self, body, on_done):
         """POST /api/sites/query without blocking (the dialog's running count)."""
         return self.post_async('/api/sites/query', dict(body, **self._lang()), on_done)
+
+    def count_sites_async(self, body, on_done):
+        """POST /api/sites/count: the matches past the query's 10,000 cap, {'total': n}.
+        A server before 1.1.67 refuses a token here (403); the caller does without."""
+        selection = {'filters': body.get('filters') or [], 'bbox': body.get('bbox')}
+        return self.post_async('/api/sites/count', dict(selection, **self._lang()), on_done)
 
     def revoke_current(self):
         """End this token on the server (Disconnect): the one write a token may make."""

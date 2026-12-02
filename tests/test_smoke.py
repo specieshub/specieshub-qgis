@@ -66,6 +66,41 @@ class FakeIface:
     def removePluginMenu(self, name, action):
         pass
 
+    # the layer tree's right-click actions (0.1.4)
+    def addCustomActionForLayerType(self, action, menu, layer_type, all_layers):
+        self.layer_type_action = action
+        self.layer_actions = []
+
+    def addCustomActionForLayer(self, action, layer):
+        self.layer_actions.append(layer.id())
+
+    def removeCustomActionForLayerType(self, action):
+        self.layer_type_action = None
+
+    def messageBar(self):
+        if not hasattr(self, 'bar'):
+            from qgis.gui import QgsMessageBar
+            self.bar = QgsMessageBar()
+        return self.bar
+
+
+class LargeClient(FakeClient):
+    """An account past the query's 10,000 cap; exact=None stands for a server before 1.1.67 (403)."""
+
+    def __init__(self, exact):
+        self.exact = exact
+
+    def query(self, path, body):
+        return {'rows': [], 'total': 10000, 'totalCapped': True, 'hasMore': True, 'nextCursor': None}
+
+    def count_sites_async(self, body, on_done):
+        self.count_body = body
+        if self.exact is None:
+            from specieshub.api import ApiError
+            on_done(None, ApiError('Forbidden', 403))
+        else:
+            on_done({'total': self.exact}, None)
+
 
 class SmokeTest(unittest.TestCase):
 
@@ -85,22 +120,26 @@ class SmokeTest(unittest.TestCase):
         submenu = plugin._plugin_menu()
         self.assertIsNotNone(submenu)
         self.assertFalse(submenu.icon().isNull())
-        self.assertEqual([a.text() for a in submenu.actions()], ['Add data...', 'Refresh layer', 'Sign in...', 'About SpeciesHub'])
+        self.assertEqual([a.text() for a in submenu.actions()],
+                         ['Add data...', 'Refresh layer', 'Refresh layers when a project opens', 'Sign in...', 'About SpeciesHub'])
+        self.assertTrue(submenu.actions()[2].isCheckable())
+        self.assertEqual(iface.layer_type_action.text(), 'Refresh from SpeciesHub')
         self.assertTrue(submenu.actions()[0].icon().isNull())  # text only in the menu
         self.assertEqual(len(iface.toolbar.actions()), 1)
         self.assertFalse(iface.toolbar.actions()[0].icon().isNull())  # the toolbar button has the logo
         plugin.unload()
+        self.assertIsNone(iface.layer_type_action)
 
     def test_about_dialog_has_logo_version_and_slogan(self):
         from qgis.PyQt.QtWidgets import QLabel
         from specieshub.dialogs.about_dialog import AboutDialog, plugin_version
         from specieshub.settings import Settings
         dialog = AboutDialog(Settings())
-        self.assertEqual(plugin_version(), '0.1.3')
+        self.assertEqual(plugin_version(), '0.1.4')
         texts = ' '.join(label.text() for label in dialog.findChildren(QLabel))
         self.assertIn('Official plugin for QGIS', texts)
         self.assertIn('Home for biodiversity data', texts)
-        self.assertIn('Version 0.1.3', texts)
+        self.assertIn('Version 0.1.4', texts)
         self.assertEqual(dialog.card_title.text(), 'Not connected')
         self.assertEqual(dialog.card_button.text(), 'Sign in')
         dialog.close()
@@ -221,6 +260,89 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(dialog.layer_name, 'SpeciesHub - All data - Parus major - Nest')
         dialog.close()
 
+    def test_large_load_counts_all_notes_and_asks(self):
+        from unittest import mock
+        from qgis.PyQt.QtWidgets import QMessageBox
+        from specieshub.compat import enum_value
+        from specieshub.dialogs.add_layer_dialog import AddLayerDialog
+        from specieshub.settings import Settings
+        client = LargeClient(1300000)
+        dialog = AddLayerDialog(client, Settings())
+        dialog.load_reference_lists()
+        dialog._count()
+        self.assertEqual(dialog.count_label.text(), '1,300,000 sites match')
+        self.assertEqual(dialog.load.text(), 'Load 1,300,000 sites')
+        self.assertTrue(dialog.total_exact)
+        self.assertEqual(client.count_body['filters'], [])
+        # the count route takes the selection only, with the app's language params
+        from specieshub.api import ApiClient
+        api = ApiClient('https://example.org', locale='lt-LT')
+        with mock.patch.object(ApiClient, 'post_async') as posted:
+            api.count_sites_async({'filters': [1], 'bbox': None, 'after': None, 'limit': 500}, None)
+        self.assertEqual(posted.call_args[0][:2], ('/api/sites/count', {'filters': [1], 'bbox': None, 'locale': 'lt-LT'}))
+        self.assertFalse(dialog.size_note.isHidden())
+        dialog.file.setText('/tmp/big')
+        cancel, yes = enum_value(QMessageBox, 'StandardButton', 'Cancel'), enum_value(QMessageBox, 'StandardButton', 'Yes')
+        with mock.patch.object(QMessageBox, 'question', return_value=cancel) as asked:
+            dialog.accept()
+        self.assertEqual(asked.call_count, 1)
+        self.assertEqual(dialog.result(), 0)  # still open
+        with mock.patch.object(QMessageBox, 'question', return_value=yes):
+            dialog.accept()
+        self.assertEqual(dialog.result(), 1)
+        # an older server refuses the count: "more than", the note, and no question
+        old = AddLayerDialog(LargeClient(None), Settings())
+        old.load_reference_lists()
+        old._count()
+        self.assertEqual(old.count_label.text(), 'More than 10,000 sites match')
+        self.assertFalse(old.total_exact)
+        self.assertFalse(old.size_note.isHidden())
+        # a small load has no note
+        small = AddLayerDialog(FakeClient(), Settings())
+        small.load_reference_lists()
+        small._count()
+        self.assertTrue(small.size_note.isHidden())
+
+    def test_progress_above_the_map_and_one_load_at_a_time(self):
+        from specieshub.plugin import SpeciesHubPlugin
+
+        class FakeTask:
+            layer_name = 'Birds'
+            sites, total, adding_columns, cancelled, since = 0, None, False, False, None
+
+            def cancel(self):
+                self.cancelled = True
+
+        iface = FakeIface()
+        plugin = SpeciesHubPlugin(iface)
+        task = FakeTask()
+        plugin._tasks.append(task)
+        plugin._show_progress(task)
+        item, _timer = plugin._progress[task]
+        from qgis.PyQt.QtWidgets import QProgressBar, QPushButton
+        bar = item.findChild(QProgressBar)
+        task.sites = 12000
+        plugin._update_progress(task, item, bar)
+        self.assertEqual(item.text(), 'Loading Birds: 12,000 sites so far')
+        self.assertEqual(bar.maximum(), 0)  # moving, no percentage
+        task.total = 48000
+        plugin._update_progress(task, item, bar)
+        self.assertEqual(item.text(), 'Loading Birds: 12,000 of 48,000 sites')
+        self.assertEqual(bar.value(), 25)
+        task.since, task.sites, task.total = '2026-12-01T10:00:00.000Z', 0, None
+        plugin._update_progress(task, item, bar)
+        self.assertEqual(item.text(), 'Refreshing Birds: looking for changes...')
+        task.adding_columns = True
+        plugin._update_progress(task, item, bar)
+        self.assertEqual(item.text(), 'Birds: adding the recorded field columns...')
+        item.findChild(QPushButton).click()
+        self.assertTrue(task.cancelled)
+        self.assertTrue(plugin._busy())  # a second load is refused while one runs
+        plugin._tasks.remove(task)
+        plugin._hide_progress(task)
+        self.assertFalse(plugin._busy())
+        self.assertEqual(plugin._progress, {})
+
     def test_gpkg_writer_recorded_columns_and_style(self):
         from specieshub import model
         from specieshub.loader import LoadTask
@@ -267,6 +389,68 @@ class SmokeTest(unittest.TestCase):
         self.assertEqual(task2.columns, [])
         layer.dataProvider().reloadData()
         self.assertEqual(layer.featureCount(), 2)
+
+
+    def test_refresh_changes_the_layer_in_place(self):
+        from unittest import mock
+        from specieshub import model, loader
+        from specieshub.loader import LoadTask
+
+        def site(site_id, species, observations):
+            return {'id': site_id, 'species': species, 'geojson': {'coordinates': [25.0, 54.0]}, 'observations': observations}
+
+        class FakeApi:
+            pages = []
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def query(self, path, body):
+                FakeApi.bodies.append(body)
+                return FakeApi.pages.pop(0)
+
+        path = tempfile.mktemp(suffix='.gpkg')
+        request = model.LayerRequest()
+        # the first load: three sites, and the server's clock
+        FakeApi.bodies = []
+        FakeApi.pages = [{'rows': [site('s1', 'Parus major', [{'id': 'o1'}]),
+                                   site('s2', 'Sitta europaea', [{'id': 'o2'}, {'id': 'o3'}]),
+                                   site('s3', 'Picus viridis', [{'id': 'o4'}])],
+                          'total': 3, 'totalCapped': False, 'hasMore': False, 'serverTime': '2026-12-01T10:00:00.000Z'}]
+        with mock.patch.object(loader, 'ApiClient', FakeApi):
+            full = LoadTask('https://x', '', '', request, path, 'sites')
+            self.assertTrue(full.run())
+        self.assertEqual(full.server_time, '2026-12-01T10:00:00.000Z')
+        self.assertEqual(FakeApi.bodies[0]['limit'], 2000)
+        # the refresh: s2 edited (one observation left, a new field), s3 deleted,
+        # s4 new, s9 changed elsewhere and not in this layer
+        FakeApi.bodies = []
+        FakeApi.pages = [{'rows': [site('s2', 'Sitta europaea', [{'id': 'o2', 'data': {'nest_height': '3'}}]),
+                                   site('s4', 'Dendrocopos major', [{'id': 'o5'}])],
+                          'total': 2, 'totalCapped': False, 'hasMore': False, 'serverTime': '2026-12-02T10:00:00.000Z',
+                          'changed': ['s2', 's4', 's9'], 'removed': ['s3'], 'capped': False}]
+        with mock.patch.object(loader, 'ApiClient', FakeApi):
+            task = LoadTask('https://x', '', '', request, path, 'sites', since=full.server_time)
+            self.assertTrue(task.run())
+        self.assertEqual(FakeApi.bodies[0]['since'], '2026-12-01T10:00:00.000Z')
+        self.assertTrue(task.incremental)
+        self.assertEqual((task.sites, task.removed_sites, task.server_time), (2, 1, '2026-12-02T10:00:00.000Z'))
+        layer = QgsVectorLayer(path + '|layername=sites', 'sites', 'ogr')
+        by_id = {f['observation_id']: f for f in layer.getFeatures()}
+        self.assertEqual(sorted(by_id), ['o1', 'o2', 'o5'])
+        self.assertEqual(by_id['o2']['nest_height'], '3')
+        self.assertEqual(by_id['o1']['nest_height'], None)
+        # a server before 1.1.67 (no lists) or too many changes: the layer is reloaded whole
+        FakeApi.pages = [{'rows': [], 'total': 0, 'hasMore': False, 'capped': True, 'changed': [], 'removed': []},
+                         {'rows': [site('s1', 'Parus major', [{'id': 'o1'}])], 'total': 1, 'hasMore': False,
+                          'serverTime': '2026-12-03T10:00:00.000Z'}]
+        with mock.patch.object(loader, 'ApiClient', FakeApi):
+            again = LoadTask('https://x', '', '', request, path, 'sites', since=task.server_time)
+            self.assertTrue(again.run())
+        self.assertFalse(again.incremental)
+        self.assertIsNone(again.since)
+        layer.dataProvider().reloadData()
+        self.assertEqual(layer.featureCount(), 1)
 
 
 if __name__ == '__main__':

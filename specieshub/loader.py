@@ -1,6 +1,6 @@
 """Background load: the pages of one LayerRequest into a GeoPackage layer.
-Runs as a QgsTask so QGIS stays responsive; progress goes to the task
-manager, cancel is honoured between pages and inside a request (QgsFeedback).
+Runs as a QgsTask so QGIS stays responsive; its progress shows above the map
+(plugin.py), cancel is honoured between pages and inside a request (QgsFeedback).
 
 The recorded fields' columns come from the data, as the app's download
 spreads them: the pages are written with the table's own columns while the
@@ -8,11 +8,19 @@ observations' field values are kept aside, and once the last page is in, one
 column per field that has a value somewhere is added to the file and filled.
 A field nobody filled gets no column (Danas, 2026-10-28, after prod showed a
 table of NULL columns from the type definitions).
+
+A refresh with `since` (0.1.4, server 1.1.67) changes the layer in place: the
+server lists the sites changed or removed since the last read, their
+observations are deleted from the layer and the sites that still match come
+back as new rows; a field column they need is added on the way. When the
+server cannot answer that (older, or more changes than its lists hold) the
+layer is reloaded whole. A cancelled refresh leaves `loadedAt` as it was, so
+the next one repeats the same changes.
 """
 
 import os
 
-from qgis.core import (QgsTask, QgsFeedback, QgsVectorFileWriter, QgsCoordinateReferenceSystem,
+from qgis.core import (QgsTask, QgsFeedback, QgsVectorFileWriter, QgsCoordinateReferenceSystem, QgsFeature,
                        QgsCoordinateTransformContext, QgsWkbTypes, QgsVectorLayer, QgsFeatureRequest)
 
 from . import model
@@ -23,7 +31,8 @@ from .compat import enum_value
 
 class LoadTask(QgsTask):
 
-    def __init__(self, server_url, authcfg, locale, request, path, layer_name, on_done=None, vernacular=''):
+    def __init__(self, server_url, authcfg, locale, request, path, layer_name, on_done=None, vernacular='',
+                 expected_total=None, since=None, quiet=False):
         super().__init__('SpeciesHub: loading observations', enum_value(QgsTask, 'Flag', 'CanCancel'))
         self.server_url = server_url
         self.authcfg = authcfg
@@ -37,8 +46,17 @@ class LoadTask(QgsTask):
         self.fields = model.build_fields()
         self.count = 0          # observations written
         self.sites = 0          # sites read, against the server's total for the progress
-        self.total = None
+        # The sites to read: the dialog's exact count when it had one, else the
+        # first page's total unless that stopped at the query's cap (then the
+        # progress counts sites without a percentage)
+        self.total = int(expected_total) if expected_total else None
         self.total_capped = False
+        self.adding_columns = False  # the last step, after every page is in
+        self.since = since       # a refresh: the layer's loadedAt
+        self.quiet = quiet       # the refresh when a project opens: a note only when something changed
+        self.incremental = False # True once the refresh is applied in place
+        self.removed_sites = 0   # a refresh's sites that left the layer
+        self.server_time = None  # the layer's next loadedAt
         self.recorded = {}      # observation id -> {field: text}, the observations with a value
         self.columns = []       # the recorded fields' columns, in the order they are added
         self.error = ''
@@ -49,6 +67,12 @@ class LoadTask(QgsTask):
 
     def run(self):
         try:
+            if self.since and self._refresh_in_place():
+                self.setProgress(100.0)
+                return True
+            if self.isCanceled():
+                return False
+            self.since = None  # reloaded whole
             if not self._write_pages():
                 return False
             self._add_recorded_columns()
@@ -71,9 +95,11 @@ class LoadTask(QgsTask):
                 if self.isCanceled():
                     return False
                 page = client.query(model.ENDPOINT, self.request.body(after))
-                if self.total is None:
-                    self.total = page.get('total')
+                if after is None:
+                    self.server_time = page.get('serverTime')
+                if self.total is None and after is None:
                     self.total_capped = bool(page.get('totalCapped'))
+                    self.total = None if self.total_capped else page.get('total')
                 rows = page.get('rows') or []
                 features = []
                 for row in rows:
@@ -93,6 +119,81 @@ class LoadTask(QgsTask):
         finally:
             del writer  # closes the file
 
+    # The refresh: True when applied in place, False when the layer has to be
+    # reloaded whole (or the refresh was cancelled - run() checks)
+    def _refresh_in_place(self):
+        client = ApiClient(self.server_url, self.authcfg, self.locale, feedback=self.feedback,
+                           vernacular=self.vernacular)
+        page = client.query(model.ENDPOINT, self.request.body(since=self.since))
+        if 'changed' not in page or page.get('capped'):
+            return False  # a server before 1.1.67, or more changes than its lists hold
+        layer = QgsVectorLayer('%s|layername=%s' % (self.path, self.layer_name), self.layer_name, 'ogr')
+        if not layer.isValid():
+            return False
+        self.incremental = True
+        self.server_time = page.get('serverTime')
+        self.total = None if page.get('totalCapped') else page.get('total')
+        provider = layer.dataProvider()
+        dropped = self._drop_sites(layer, set(page.get('changed') or []) | set(page.get('removed') or []))
+        returned = set()
+        while True:
+            rows = page.get('rows') or []
+            returned.update(str(row.get('id') or '') for row in rows)
+            self._add_rows(layer, provider, rows)
+            self.sites += len(rows)
+            if self.total:
+                self.setProgress(min(99.0, 99.0 * self.sites / self.total))
+            after = page.get('nextCursor')
+            if not page.get('hasMore') or not after or self.isCanceled():
+                break
+            page = client.query(model.ENDPOINT, self.request.body(after, since=self.since))
+        self.removed_sites = len(dropped - returned)
+        return not self.isCanceled()
+
+    # Deletes the observations of these sites from the layer; the site ids it held
+    def _drop_sites(self, layer, site_ids):
+        if not site_ids:
+            return set()
+        site_index = layer.fields().indexOf('site_id')
+        request = QgsFeatureRequest().setFlags(enum_value(QgsFeatureRequest, 'Flag', 'NoGeometry')).setSubsetOfAttributes([site_index])
+        fids, found = [], set()
+        for feature in layer.getFeatures(request):
+            site_id = feature[site_index]
+            if site_id in site_ids:
+                fids.append(feature.id())
+                found.add(site_id)
+        if fids and not layer.dataProvider().deleteFeatures(fids):
+            raise ApiError('Could not update ' + self.path)
+        return found
+
+    # One page of a refresh as the layer's own features: its columns, with the
+    # recorded field values in theirs (a column added when a field first has one)
+    def _add_rows(self, layer, provider, rows):
+        pairs = [pair for row in rows for pair in model.features_from_row(row, self.fields, self.server_url)]
+        if not pairs:
+            return
+        missing = sorted({model.column_name(name) for _feature, recorded in pairs for name in recorded}
+                         - set(layer.fields().names()))
+        if missing:
+            if not provider.addAttributes([model.recorded_field(column) for column in missing]):
+                raise ApiError('Could not add the recorded fields to ' + self.path)
+            layer.updateFields()
+            self.columns.extend(missing)
+        fields = layer.fields()
+        base = [f.name() for f in self.fields]
+        features = []
+        for source, recorded in pairs:
+            feature = QgsFeature(fields)
+            feature.setGeometry(source.geometry())
+            for name in base:
+                feature[name] = source[name]
+            for name, value in recorded.items():
+                feature[model.column_name(name)] = value
+            features.append(feature)
+        if not provider.addFeatures(features):
+            raise ApiError('Could not write to ' + self.path)
+        self.count += len(features)
+
     # The fields with a value, as columns: the forms' order first (field_labels),
     # then the rest - fields no type defines any more - by name
     def _used_fields(self):
@@ -103,6 +204,7 @@ class LoadTask(QgsTask):
         return ordered + sorted(used - set(ordered))
 
     def _add_recorded_columns(self):
+        self.adding_columns = True
         fields = self._used_fields()
         if not fields:
             return

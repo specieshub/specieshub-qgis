@@ -13,13 +13,16 @@ from qgis.PyQt.QtCore import QDateTime, Qt, QVariant
 
 from .compat import enum_value
 
-PAGE_LIMIT = 500  # the server's cap for one page
+PAGE_LIMIT = 2000  # the server's cap for one GIS page since 1.1.67; an older one gives 500
 ENDPOINT = '/api/gis/observations'
 CONTAINER_ALL = 'all'
 CONTAINER_PRIVATE = 'private'
 CONTAINER_GROUP = 'group'
 REQUEST_PROPERTY = 'specieshub/request'
 SERVER_PROPERTY = 'specieshub/server'
+# The server's clock when the layer's data was read: the next refresh asks for
+# what changed after it (0.1.4). A layer without it is reloaded whole.
+LOADED_PROPERTY = 'specieshub/loadedAt'
 
 
 @dataclass
@@ -46,8 +49,10 @@ class LayerRequest:
             chips.append({'type': 'types', 'values': [str(self.obs_type)]})
         return chips
 
-    def body(self, after=None, limit=PAGE_LIMIT):
+    def body(self, after=None, limit=PAGE_LIMIT, since=None):
         body = {'filters': self.filters(), 'bbox': self.bbox or None, 'after': after, 'limit': int(limit)}
+        if since:
+            body['since'] = since
         return body
 
     def label(self):

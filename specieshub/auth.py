@@ -53,3 +53,12 @@ def token_exists(authcfg):
         return bool(authcfg) and authcfg in _manager().configIds()
     except AuthError:
         return False
+
+
+def unlocked():
+    """True when this session already has the master password, so reading the
+    token asks nothing: the refresh when a project opens waits for it (0.1.4)."""
+    try:
+        return _manager().masterPasswordIsSet()
+    except AuthError:
+        return False

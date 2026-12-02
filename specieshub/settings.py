@@ -53,6 +53,15 @@ class Settings:
     def output_dir(self, value):
         self._set('output_dir', value)
 
+    # The SpeciesHub layers catch up when a project opens (0.1.4); a menu item turns it off
+    @property
+    def refresh_on_open(self):
+        return str(self._get('refresh_on_open', 'true')).lower() not in ('false', '0')
+
+    @refresh_on_open.setter
+    def refresh_on_open(self, value):
+        self._set('refresh_on_open', 'true' if value else 'false')
+
     # Both languages come from the account's settings in the app, as the app
     # itself sends them; an account that has not chosen yet gets the QGIS
     # locale's, which is what the app's first login would store.
